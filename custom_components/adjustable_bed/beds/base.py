@@ -1991,6 +1991,33 @@ class BedController(ABC):
         """
         raise NotImplementedError("Light color control not supported on this bed")
 
+    @property
+    def supports_light_effects(self) -> bool:
+        """Return True if the light exposes discrete named color presets.
+
+        For beds whose under-bed light only accepts a fixed set of colors
+        (e.g. cycled via a single "next" command) rather than continuous RGB,
+        the light platform uses HA's `effect` list instead of a color wheel —
+        a wheel would let the user pick colors the hardware can't render.
+        """
+        return False
+
+    @property
+    def light_effect_list(self) -> list[str] | None:
+        """Return the named light presets for supports_light_effects beds, or None."""
+        return None
+
+    async def set_light_effect(self, effect: str) -> None:
+        """Select a named light preset.
+
+        Args:
+            effect: One of the names returned by light_effect_list
+
+        Raises:
+            NotImplementedError: If the bed doesn't support light effects
+        """
+        raise NotImplementedError("Light effect control not supported on this bed")
+
     async def set_light_color_rgbw(self, rgbw_color: tuple[int, int, int, int]) -> None:
         """Set light RGBW color.
 

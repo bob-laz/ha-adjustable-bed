@@ -56,7 +56,7 @@ Use the separate [SleepSpa S9000AI protocol](sleepstar.md) for that device name.
 | Zero-G Preset | ✅ | ✅ | ✅ |
 | Anti-Snore Preset | ❌ | ❌ | ✅ |
 | Lounge Preset | ❌ | ❌ | ✅ |
-| Under-Bed Lights | ❌ | ❌ | ✅ (on/off and level 0-6) |
+| Under-Bed Lights | ❌ | ❌ | ✅ (on/off, level 0-6, 7-color cycle) |
 | Massage | ❌ | ❌ | ✅ (toggle/off, 3 wave modes, timer) |
 | Massage Intensity | ❌ | ❌ | ✅ (head/foot steps and combined level 0-7) |
 
@@ -234,11 +234,46 @@ query is `5A B0 00 A5`.
 
 | Command | Action |
 |---------|--------|
-| `0x71` | Toggle under-bed light |
-| `0x73` | Turn under-bed light on |
+| `0x71` | Advance under-bed light to the next state (see below) |
+| `0x73` | Turn under-bed light on (always resolves to White) |
 | `0x74` | Turn under-bed light off |
 
 Direct brightness uses `5A E0 04 00 [level 0-6] 00 00 A5`.
+
+**`0x71` ("Toggle") is not a simple on/off — it advances through a fixed
+8-state loop**, confirmed by direct BLE capture against a real Adjustable
+Comfort CB.25.42.02 (Sleepy's Elite BOX25 Star) unit, cross-referenced against
+the physical remote's own color button order:
+
+```text
+Off → White → Red → Orange → Yellow → Green → Blue → Purple → (wraps to Off)
+```
+
+Sending `0x71` (or `0x73` for the White/Off shortcut) repeatedly with the bed
+disconnected between presses reproduces exactly the remote's own color
+button. There is no direct "set to color X" command — reaching a specific
+color requires stepping through the loop from a known state. `0x73`
+(`LIGHT_ON_WHITE`) is the only reliable absolute reset point: it was verified
+to resolve to White regardless of the color showing beforehand, unlike `0x71`
+which is purely relative. The integration's `set_light_effect()` exploits this
+by sending `LIGHT_ON_WHITE` first, then the exact number of `0x71` presses
+needed to reach the requested preset can always be computed from that known
+White starting point (see `_LIGHT_COLOR_CYCLE` in `sleepys_box25.py`).
+
+The bed echoes its resulting light state (mode byte + literal RGB) via the
+status frame documented under **Notification Parsing** below.
+
+**The `light` entity exposes these 7 colors as a discrete effect list, not a
+color wheel.** `ColorMode.RGB` would let a user pick any of 16 million colors,
+but this hardware can only render 7 fixed presets — a wheel would be actively
+misleading (every other RGB bed type in this project, e.g. Richmat, Remacro,
+Leggett Gen2, sends genuine continuous RGB bytes to real continuous-color
+hardware; this is the only one that only cycles a fixed list). So this
+controller instead sets `supports_light_effects = True` (a new capability
+`light.py` and `base.py` support generically), and the entity uses
+`ColorMode.BRIGHTNESS` + `LightEntityFeature.EFFECT`: a real brightness slider
+mapped onto the OEM's 0-6 level command, and an "Effect" dropdown listing the
+7 color names, which calls `set_light_effect(name)`.
 
 #### Massage Commands
 
@@ -303,10 +338,32 @@ notification `A5 0D 11 01 16 00 00 ...` therefore reports head position 22.
 Parsing is selected by this notification header, not by a pending-query token
 or the runtime dialect.
 
-`A5 0B` is the massage/status branch. Remaining duration is the big-endian
-value `(byte[4] << 8) | byte[5]`; 1-600, 601-1200, and 1201-1800 seconds map to
-the 10, 20, and 30 minute timer choices. The OEM parser consumes each BLE value
-event directly and does not reassemble fragments.
+`A5 0B` is shared by two distinct status frames that must be disambiguated by
+byte 2, not just the two-byte `A5 0B` prefix:
+
+- **`A5 0B 0E ...`** (16 bytes) is the massage/timer branch. Remaining
+  duration is the big-endian value `(byte[4] << 8) | byte[5]`; 1-600,
+  601-1200, and 1201-1800 seconds map to the 10, 20, and 30 minute timer
+  choices.
+- **`A5 0B 11 ...`** (20 bytes) is the under-bed light status frame, confirmed
+  by direct capture:
+
+  ```text
+  A5 0B 11 01 00 00 [20|10] 00 00 00 00 00 09 10 [mode] 10 [R] [G] [B] 70
+  ```
+
+  Byte 14 is the light mode (`0x50`=Off, `0x51`=White, `0x52`=Red,
+  `0x53`=Orange, `0x54`=Yellow, `0x55`=Green, `0x56`=Blue, `0x57`=Purple —
+  the same 8-state loop `0x71` cycles through). Bytes 16-18 are the literal
+  RGB value for that mode (`00 00 00` for Off). Bytes 4-5 are always `00 00`
+  in this frame, which — before this was identified — meant every light
+  change was silently misparsed by the massage/timer branch above as
+  "massage timer reset to off" whenever a bed reported both statuses over
+  the same characteristic. The parser must check byte 2 (`0x0E` vs `0x11`)
+  before falling back to the massage/timer interpretation.
+
+The OEM parser consumes each BLE value event directly and does not reassemble
+fragments.
 
 ## Checksum Calculation (BOX15 only)
 

@@ -7,12 +7,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_EFFECT,
     ATTR_RGB_COLOR,
     ATTR_RGBW_COLOR,
     LightEntity,
     LightEntityDescription,
 )
-from homeassistant.components.light.const import ColorMode
+from homeassistant.components.light.const import ColorMode, LightEntityFeature
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
@@ -142,6 +144,32 @@ class AdjustableBedLight(AdjustableBedEntity, RestoreEntity, LightEntity):
         self._attr_unique_id = f"{coordinator.address}_{description.key}"
 
         controller = coordinator.controller
+        self._supports_discrete_light_control = (
+            controller is not None and controller.supports_discrete_light_control
+        )
+        self._attr_is_on = False
+
+        self._supports_effects = controller is not None and controller.supports_light_effects
+        if self._supports_effects:
+            # Discrete-preset lights (e.g. a bed whose light only cycles
+            # through a fixed color list) use effect selection instead of a
+            # color wheel — a wheel would let the user pick colors the
+            # hardware can't actually render.
+            self._supports_brightness = (
+                controller is not None and controller.supports_light_level_control
+            )
+            self._max_light_level = controller.light_level_max if controller is not None else 0
+            self._attr_color_mode = (
+                ColorMode.BRIGHTNESS if self._supports_brightness else ColorMode.ONOFF
+            )
+            self._attr_supported_color_modes = {self._attr_color_mode}
+            self._attr_supported_features = LightEntityFeature.EFFECT
+            self._attr_effect_list = controller.light_effect_list
+            self._attr_effect = None
+            self._attr_brightness = None
+            self._default_rgb_color = None
+            return
+
         color_mode_str = controller.supported_color_mode if controller is not None else None
         if color_mode_str == "rgbw":
             self._attr_color_mode = ColorMode.RGBW
@@ -151,11 +179,7 @@ class AdjustableBedLight(AdjustableBedEntity, RestoreEntity, LightEntity):
             self._attr_supported_color_modes = {ColorMode.RGB}
 
         default_rgb = controller.default_light_rgb_color if controller is not None else None
-        self._supports_discrete_light_control = (
-            controller is not None and controller.supports_discrete_light_control
-        )
         self._default_rgb_color = _normalize_rgb_color(default_rgb)
-        self._attr_is_on = False
         if self._attr_color_mode == ColorMode.RGBW:
             # Default RGBW: use default RGB + white=255
             if self._default_rgb_color is not None:
@@ -175,7 +199,12 @@ class AdjustableBedLight(AdjustableBedEntity, RestoreEntity, LightEntity):
         # the older restored value rather than be overwritten by it.
         if (last_state := await self.async_get_last_state()) is not None:
             self._attr_is_on = last_state.state == STATE_ON
-            if self._attr_color_mode == ColorMode.RGBW:
+            if self._supports_effects:
+                self._attr_effect = last_state.attributes.get(ATTR_EFFECT, self._attr_effect)
+                self._attr_brightness = last_state.attributes.get(
+                    ATTR_BRIGHTNESS, self._attr_brightness
+                )
+            elif self._attr_color_mode == ColorMode.RGBW:
                 restored_rgbw = _normalize_rgbw_color(last_state.attributes.get(ATTR_RGBW_COLOR))
                 if restored_rgbw is not None:
                     self._attr_rgbw_color = restored_rgbw
@@ -211,6 +240,21 @@ class AdjustableBedLight(AdjustableBedEntity, RestoreEntity, LightEntity):
             if is_on != self._attr_is_on:
                 self._attr_is_on = is_on
                 changed = True
+
+        if self._supports_effects:
+            effect = state.get("under_bed_lights_effect")
+            if effect is not None and effect != self._attr_effect:
+                self._attr_effect = effect
+                changed = True
+            if self._supports_brightness and "light_level" in state and self._max_light_level:
+                new_brightness = round(state["light_level"] / self._max_light_level * 255)
+                if new_brightness != self._attr_brightness:
+                    self._attr_brightness = new_brightness
+                    changed = True
+            if changed:
+                self.async_write_ha_state()
+            return
+
         rgb = state.get("under_bed_lights_rgb")
         if rgb is not None and len(rgb) == 3:
             r, g, b = rgb
@@ -227,11 +271,41 @@ class AdjustableBedLight(AdjustableBedEntity, RestoreEntity, LightEntity):
             self.async_write_ha_state()
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        """Turn the light on and optionally set a specific color."""
-        if self._attr_color_mode == ColorMode.RGBW:
+        """Turn the light on and optionally set a specific color/effect."""
+        if self._supports_effects:
+            await self._turn_on_effect(**kwargs)
+        elif self._attr_color_mode == ColorMode.RGBW:
             await self._turn_on_rgbw(**kwargs)
         else:
             await self._turn_on_rgb(**kwargs)
+
+    async def _turn_on_effect(self, **kwargs: Any) -> None:
+        """Turn on with a named effect (discrete preset) and/or brightness.
+
+        An explicit effect change always resets to a known color first inside
+        set_light_effect(); a brightness-only change (the light already on,
+        just dragging the brightness slider) must not re-trigger that reset.
+        """
+        requested_effect = kwargs.get(ATTR_EFFECT)
+        requested_brightness = kwargs.get(ATTR_BRIGHTNESS)
+        was_on = self._attr_is_on
+
+        async def _turn_on(ctrl: BedController) -> None:
+            if requested_effect is not None:
+                await ctrl.set_light_effect(requested_effect)
+            elif not was_on and getattr(ctrl, "supports_explicit_light_on_control", False):
+                await ctrl.lights_on()
+            if requested_brightness is not None and self._supports_brightness:
+                level = max(1, round(requested_brightness / 255 * ctrl.light_level_max))
+                await ctrl.set_light_level(level)
+
+        await self._coordinator.async_execute_controller_command(_turn_on, cancel_running=False)
+        self._attr_is_on = True
+        if requested_effect is not None:
+            self._attr_effect = requested_effect
+        if requested_brightness is not None:
+            self._attr_brightness = requested_brightness
+        self.async_write_ha_state()
 
     async def _turn_on_rgb(self, **kwargs: Any) -> None:
         """Turn on with RGB color mode."""

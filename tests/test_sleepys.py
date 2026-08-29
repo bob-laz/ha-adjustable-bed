@@ -1434,6 +1434,237 @@ class TestSleepysBox25Controller:
         assert coordinator.controller_state["light_level"] == 0
         assert coordinator.controller_state["under_bed_lights_on"] is False
 
+    async def test_light_capability_flags_advertise_effect_support(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """BOX25 Star should advertise a discrete effect list, not a color wheel.
+
+        This hardware only cycles through 7 fixed colors via a single "next"
+        command -- there is no continuous RGB set command -- so the light
+        platform must use HA's effect feature rather than ColorMode.RGB,
+        which would let the user pick colors that don't exist.
+        """
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        assert controller.supports_light_color_control is True
+        assert controller.supports_light_effects is True
+        assert controller.light_effect_list == [
+            "White",
+            "Red",
+            "Orange",
+            "Yellow",
+            "Green",
+            "Blue",
+            "Purple",
+        ]
+
+    async def test_set_light_effect_sends_next_presses_from_white(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """set_light_effect should reset to White, then step LIGHT_TOGGLE to
+        the target.
+
+        BOX25 Star has no direct "set color" command; LIGHT_TOGGLE (0x71) only
+        advances through a fixed 8-state loop confirmed by direct BLE capture:
+        Off -> White -> Red -> Orange -> Yellow -> Green -> Blue -> Purple ->
+        (wraps to Off). set_light_effect() sends LIGHT_ON_WHITE first to
+        guarantee White (index 0) as the starting point, so "Blue" (index 5)
+        requires exactly 5 LIGHT_TOGGLE presses after it.
+        """
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        with (
+            patch.object(controller, "write_command", AsyncMock()) as mock_write,
+            patch(
+                "custom_components.adjustable_bed.beds.sleepys_box25.asyncio.sleep",
+                AsyncMock(),
+            ),
+        ):
+            await controller.set_light_effect("Blue")
+
+        assert [call.args[0] for call in mock_write.await_args_list] == [
+            Box25Commands.LIGHT_ON_WHITE,
+            Box25Commands.LIGHT_TOGGLE,
+            Box25Commands.LIGHT_TOGGLE,
+            Box25Commands.LIGHT_TOGGLE,
+            Box25Commands.LIGHT_TOGGLE,
+            Box25Commands.LIGHT_TOGGLE,
+        ]
+        assert coordinator.controller_state["under_bed_lights_rgb"] == (0, 0, 255)
+        assert coordinator.controller_state["under_bed_lights_on"] is True
+        assert coordinator.controller_state["under_bed_lights_effect"] == "Blue"
+        assert controller._light_mode_byte == 0x56
+
+    async def test_set_light_effect_white_sends_no_toggle_presses(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """White is index 0, so only the LIGHT_ON_WHITE reset itself is sent."""
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        with patch.object(controller, "write_command", AsyncMock()) as mock_write:
+            await controller.set_light_effect("White")
+
+        mock_write.assert_awaited_once_with(Box25Commands.LIGHT_ON_WHITE, cancel_event=None)
+        assert coordinator.controller_state["under_bed_lights_rgb"] == (255, 255, 255)
+        assert coordinator.controller_state["under_bed_lights_effect"] == "White"
+
+    async def test_set_light_effect_rejects_unknown_name(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """An effect name outside the fixed 7-color list should raise, not
+        silently no-op or send an out-of-range command.
+        """
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        with (
+            patch.object(controller, "write_command", AsyncMock()) as mock_write,
+            pytest.raises(ValueError, match="Unknown BOX25 light effect"),
+        ):
+            await controller.set_light_effect("Cyan")
+
+        mock_write.assert_not_awaited()
+
+    async def test_lights_on_forwards_white_state(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """lights_on() should optimistically report White, its only outcome."""
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        with patch.object(controller, "write_command", AsyncMock()) as mock_write:
+            await controller.lights_on()
+
+        mock_write.assert_awaited_once_with(Box25Commands.LIGHT_ON_WHITE, cancel_event=None)
+        assert coordinator.controller_state["under_bed_lights_on"] is True
+        assert coordinator.controller_state["under_bed_lights_rgb"] == (255, 255, 255)
+        assert coordinator.controller_state["under_bed_lights_effect"] == "White"
+        assert controller._light_mode_byte == 0x51
+
+    async def test_lights_off_forwards_off_state(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """lights_off() should optimistically report the light as off."""
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+
+        with patch.object(controller, "write_command", AsyncMock()) as mock_write:
+            await controller.lights_off()
+
+        mock_write.assert_awaited_once_with(Box25Commands.LIGHT_OFF, cancel_event=None)
+        assert coordinator.controller_state["under_bed_lights_on"] is False
+        assert controller._light_mode_byte == 0x50
+
+    async def test_light_status_notification_updates_on_state_and_rgb(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """A5 0B 11 status frames should report on-state and literal RGB.
+
+        Captured directly from a real Adjustable Comfort CB.25.42.02 (Sleepy's
+        Elite BOX25 Star) unit after sending LIGHT_TOGGLE from White: mode
+        byte 0x52 with RGB FF 00 00 is Red.
+        """
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+        characteristic = MagicMock(uuid="test-char")
+
+        controller._on_notification(
+            characteristic,
+            bytearray.fromhex(
+                "A5 0B 11 01 00 00 20 00 00 00 00 00 09 10 52 10 FF 00 00 70"
+            ),
+        )
+
+        assert coordinator.controller_state["under_bed_lights_on"] is True
+        assert coordinator.controller_state["under_bed_lights_rgb"] == (255, 0, 0)
+        assert coordinator.controller_state["under_bed_lights_effect"] == "Red"
+        assert controller._light_mode_byte == 0x52
+
+    async def test_light_status_notification_off_mode_reports_light_off(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """Mode byte 0x50 (wrapped past Purple) should report the light off."""
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+        characteristic = MagicMock(uuid="test-char")
+
+        controller._on_notification(
+            characteristic,
+            bytearray.fromhex(
+                "A5 0B 11 01 00 00 20 00 00 00 00 00 09 10 50 10 00 00 00 70"
+            ),
+        )
+
+        assert coordinator.controller_state["under_bed_lights_on"] is False
+
+    async def test_light_status_notification_does_not_collide_with_massage_timer(
+        self,
+        hass: HomeAssistant,
+        mock_sleepys_box25_config_entry,
+        mock_coordinator_connected,
+    ):
+        """Regression test: light-status and massage-timer frames share the
+        A5 0B two-byte prefix, and light-status frames carry 00 00 in the
+        bytes the timer parser reads as seconds — before this fix, every
+        light change was silently misparsed as "massage timer reset to off".
+        Byte 2 (0x11 vs 0x0E) must disambiguate them.
+        """
+        coordinator = AdjustableBedCoordinator(hass, mock_sleepys_box25_config_entry)
+        await coordinator.async_connect()
+        controller = coordinator.controller
+        characteristic = MagicMock(uuid="test-char")
+
+        controller._on_notification(
+            characteristic,
+            bytearray.fromhex("A5 0B 0E 00 02 59 00 00 00 00 00 00 00 00 00 00"),
+        )
+        assert coordinator.controller_state["massage_timer"] == 20
+
+        controller._on_notification(
+            characteristic,
+            bytearray.fromhex(
+                "A5 0B 11 01 00 00 20 00 00 00 00 00 09 10 52 10 FF 00 00 70"
+            ),
+        )
+
+        assert coordinator.controller_state["massage_timer"] == 20
+        assert coordinator.controller_state["under_bed_lights_rgb"] == (255, 0, 0)
+
     async def test_massage_notification_maps_exact_duration_buckets(
         self,
         hass: HomeAssistant,

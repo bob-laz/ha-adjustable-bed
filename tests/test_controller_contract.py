@@ -51,6 +51,7 @@ SHARED_CAPABILITY_FLAGS: tuple[str, ...] = (
     "supports_under_bed_lights",
     "supports_discrete_light_control",
     "supports_light_color_control",
+    "supports_light_effects",
     "supports_light_cycle",
     "supports_position_feedback",
     "supports_massage",
@@ -578,9 +579,15 @@ async def test_declared_capabilities_map_to_implemented_methods(bed_type: str) -
         assert _is_overridden(controller, "lights_off")
 
     if controller.supports_light_color_control:
-        assert _is_overridden(controller, "set_light_color") or _is_overridden(
-            controller, "set_light_color_rgbw"
+        assert (
+            _is_overridden(controller, "set_light_color")
+            or _is_overridden(controller, "set_light_color_rgbw")
+            or _is_overridden(controller, "set_light_effect")
         )
+
+    if controller.supports_light_effects:
+        assert _is_overridden(controller, "set_light_effect")
+        assert controller.light_effect_list
 
     if controller.supports_memory_presets:
         assert controller.memory_slot_count > 0

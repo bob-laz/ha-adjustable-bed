@@ -58,6 +58,44 @@ def _star_extended(subcommand: int, value: int, value2: int = 0) -> bytes:
 
 _MASSAGE_MODES = (0x52, 0x53, 0x54)
 
+# Under-bed light color cycle, confirmed by direct BLE capture against a real
+# Sleepy's Elite BOX25 Star unit (Adjustable Comfort CB.25.42.02): LIGHT_TOGGLE
+# (0x71) has no direct "set color" behavior — it only advances through this
+# fixed 8-state loop, wrapping from Purple back to Off. The bed echoes its
+# resulting state (mode byte + literal RGB) in an A5 0B 11-prefixed status
+# frame; see _LIGHT_STATUS_PREFIX and _on_notification. Previously this frame
+# shared the A5 0B two-byte prefix with the massage-timer status frame and was
+# silently misparsed as "massage timer reset to off" (raw[4:6] happen to be
+# 00 00 in every captured light frame).
+_LIGHT_STATUS_PREFIX = bytes([0xA5, 0x0B, 0x11])
+_LIGHT_MODE_OFF = 0x50
+
+# (mode byte, RGB) for each state LIGHT_TOGGLE steps through after Off, in
+# order. Index 0 (White) is the guaranteed starting point after LIGHT_ON_WHITE.
+_LIGHT_COLOR_CYCLE: tuple[tuple[int, tuple[int, int, int]], ...] = (
+    (0x51, (255, 255, 255)),  # White
+    (0x52, (255, 0, 0)),  # Red
+    (0x53, (255, 128, 0)),  # Orange
+    (0x54, (255, 255, 0)),  # Yellow
+    (0x55, (0, 255, 0)),  # Green
+    (0x56, (0, 0, 255)),  # Blue
+    (0x57, (210, 0, 126)),  # Purple
+)
+
+# Empirically chosen from manual testing; the OEM app was not captured driving
+# this specific sequence, so this delay is a conservative starting point and
+# may be tunable lower.
+_LIGHT_CYCLE_STEP_DELAY = 0.3
+
+# Effect names exposed to Home Assistant, in the same order as
+# _LIGHT_COLOR_CYCLE (and the physical remote's own color button order).
+_LIGHT_EFFECT_NAMES: tuple[str, ...] = ("White", "Red", "Orange", "Yellow", "Green", "Blue", "Purple")
+
+_LIGHT_MODE_BYTE_TO_EFFECT: dict[int, str] = {
+    mode_byte: name
+    for name, (mode_byte, _rgb) in zip(_LIGHT_EFFECT_NAMES, _LIGHT_COLOR_CYCLE, strict=True)
+}
+
 
 class Box25Commands:
     """BOX25 Star protocol command constants."""
@@ -152,6 +190,7 @@ class SleepysBox25Controller(BedController):
         self._massage_intensity = 0
         self._massage_timer_minutes = 0
         self._light_level: int | None = None
+        self._light_mode_byte: int | None = None
 
     # ─── BLE Properties ──────────────────────────────────────────────────
 
@@ -209,6 +248,33 @@ class SleepysBox25Controller(BedController):
     @property
     def supports_discrete_light_control(self) -> bool:
         return True
+
+    @property
+    def supports_light_color_control(self) -> bool:
+        return True
+
+    @property
+    def supported_color_mode(self) -> str | None:
+        return "rgb"
+
+    @property
+    def default_light_rgb_color(self) -> tuple[int, int, int] | None:
+        return _LIGHT_COLOR_CYCLE[0][1]
+
+    @property
+    def supports_light_effects(self) -> bool:
+        """Use a discrete effect list instead of a color wheel.
+
+        The under-bed light only cycles through 7 fixed colors via a single
+        "next" command (LIGHT_TOGGLE) — there is no continuous RGB set
+        command, so a color wheel would let the user pick colors the
+        hardware can't actually render.
+        """
+        return True
+
+    @property
+    def light_effect_list(self) -> list[str] | None:
+        return list(_LIGHT_EFFECT_NAMES)
 
     @property
     def supports_massage(self) -> bool:
@@ -401,6 +467,23 @@ class SleepysBox25Controller(BedController):
                 if self._notify_callback:
                     self._notify_callback(key, value)
             self._is_moving = raw[17] != 0
+        elif length >= 19 and raw[0:3] == _LIGHT_STATUS_PREFIX:
+            # Must be checked before the massage-timer branch below: both frame
+            # types share the A5 0B two-byte prefix, and light-status frames
+            # always carry 00 00 in the bytes the timer parser reads as
+            # seconds, which previously caused every light change to be
+            # misreported as "massage timer reset to off".
+            mode_byte = raw[14]
+            rgb = (raw[16], raw[17], raw[18])
+            self._light_mode_byte = mode_byte
+            updates = {
+                "under_bed_lights_on": mode_byte != _LIGHT_MODE_OFF,
+                "under_bed_lights_rgb": rgb,
+            }
+            effect_name = _LIGHT_MODE_BYTE_TO_EFFECT.get(mode_byte)
+            if effect_name is not None:
+                updates["under_bed_lights_effect"] = effect_name
+            self.forward_controller_state_updates(updates)
         elif length >= 16 and raw[0:2] == bytes([0xA5, 0x0B]):
             # The app buckets the big-endian remaining duration into its three
             # timer choices. Other nibble fields are intentionally not assigned
@@ -636,12 +719,54 @@ class SleepysBox25Controller(BedController):
 
     async def lights_on(self) -> None:
         await self._write_massage_light_command(Box25Commands.LIGHT_ON_WHITE)
+        self._light_mode_byte = _LIGHT_COLOR_CYCLE[0][0]
+        self.forward_controller_state_updates(
+            {
+                "under_bed_lights_on": True,
+                "under_bed_lights_rgb": _LIGHT_COLOR_CYCLE[0][1],
+                "under_bed_lights_effect": _LIGHT_EFFECT_NAMES[0],
+            }
+        )
 
     async def lights_off(self) -> None:
         await self._write_massage_light_command(Box25Commands.LIGHT_OFF)
+        self._light_mode_byte = _LIGHT_MODE_OFF
+        self.forward_controller_state_update("under_bed_lights_on", False)
 
     async def lights_toggle(self) -> None:
         await self._write_massage_light_command(Box25Commands.LIGHT_TOGGLE)
+
+    async def set_light_effect(self, effect: str) -> None:
+        """Select a named preset by cycling LIGHT_TOGGLE from a known start.
+
+        BOX25 Star has no direct "set color" command. LIGHT_TOGGLE (0x71) only
+        advances through the fixed _LIGHT_COLOR_CYCLE loop one step at a time,
+        wrapping from Purple back to Off. lights_on() (-> LIGHT_ON_WHITE) is
+        sent first to guarantee White (index 0) as the starting point, so the
+        exact number of steps to any named preset can be computed directly
+        rather than tracked across calls.
+        """
+        try:
+            target_index = _LIGHT_EFFECT_NAMES.index(effect)
+        except ValueError as err:
+            raise ValueError(
+                f"Unknown BOX25 light effect {effect!r}; expected one of {_LIGHT_EFFECT_NAMES}"
+            ) from err
+
+        await self.lights_on()
+        for _ in range(target_index):
+            await self._write_massage_light_command(Box25Commands.LIGHT_TOGGLE)
+            await asyncio.sleep(_LIGHT_CYCLE_STEP_DELAY)
+
+        mode_byte, resolved_rgb = _LIGHT_COLOR_CYCLE[target_index]
+        self._light_mode_byte = mode_byte
+        self.forward_controller_state_updates(
+            {
+                "under_bed_lights_on": True,
+                "under_bed_lights_rgb": resolved_rgb,
+                "under_bed_lights_effect": effect,
+            }
+        )
 
     async def set_light_level(self, level: int) -> None:
         """Set the exact OEM 0-6 under-bed light brightness value."""
